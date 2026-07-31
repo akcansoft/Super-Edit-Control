@@ -4,11 +4,9 @@ Demonstrates all modes and features of the SuperEdit class.
 For detailed information, see the readme.md file.
 ===========================================================
 Mesut Akcan
-
 github.com/mesutakcan
 youtube.com/mesutakcan
 ===========================================================
-22/02/2026
 */
 
 #Requires AutoHotkey v2.0
@@ -134,6 +132,16 @@ e20 := AddExample(mGui.Add("Text", "x10 y+15 w150", "20. Initial + Colors:"),
 	SuperEdit(mGui, "x+5 yp-2 w250", "Edit me...", "Hello, SuperEdit!"))
 e20.SetNormalColors("D4EDDA", "155724")
 e20.SetFocusColors("155724", "FFFFFF")
+
+; --- 21: Mode normalization (default) ---
+e21 := AddExample(mGui.Add("Text", "x10 y+15 w150", "21. Normalize mode:"),
+	SuperEdit(mGui, "x+5 yp-2 w250", "Existing text is normalized...", "abc123"))
+e21.ModeNumeric() ; Existing value becomes "123"
+
+; --- 22: Mode normalization disabled ---
+e22 := AddExample(mGui.Add("Text", "x10 y+15 w150", "22. Keep existing:"),
+	SuperEdit(mGui, "x+5 yp-2 w250", "Existing text is preserved...", "abc123"))
+e22.ModeNumeric(false) ; Existing value stays "abc123"; future input is filtered
 
 ; -------------------------------------------------------
 ; INFO & BUTTONS

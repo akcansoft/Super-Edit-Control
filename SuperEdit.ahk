@@ -2,14 +2,14 @@
 =============================================================
 SuperEdit Class for AutoHotkey v2
 =============================================================
-Version: 1.0.1
-Date: 23/02/2026
+Version: 1.1.0
+Date: 2026-08-01
 =============================================================
 For detailed information, see the README.md file.
 Github repo: https://github.com/mesutakcan/Super-Edit-Control
 =============================================================
 Inspired by akcanSoft superText ActiveX Control
-https://github.com/akcansoft/superText-ActiveX-Control
+https://github.com/mesutakcan/superText-ActiveX-Control
 =============================================================
 Mesut Akcan
 github.com/mesutakcan
@@ -22,11 +22,11 @@ youtube.com/mesutakcan
 class SuperEdit {
 	static MODE_ALL := 0
 	static MODE_NUMERIC := 1   ; digits 0-9 + single decimal point
-	static MODE_ALPHA := 2   ; unicode letters only
-	static MODE_UPPER := 3   ; auto uppercase (locale-aware)
-	static MODE_LOWER := 4   ; auto lowercase (locale-aware)
-	static MODE_SENTENCE := 5   ; sentence case
-	static MODE_TITLE := 6   ; title case (first letter of each word)
+	static MODE_ALPHA := 2     ; unicode letters only
+	static MODE_UPPER := 3     ; auto uppercase (locale-aware)
+	static MODE_LOWER := 4     ; auto lowercase (locale-aware)
+	static MODE_SENTENCE := 5  ; sentence case
+	static MODE_TITLE := 6     ; title case (first letter of each word)
 
 	; LCMAP flags
 	static LCMAP_LOWERCASE := 0x00000100
@@ -50,118 +50,125 @@ class SuperEdit {
 		"el", "[\p{Greek}]"
 	)
 
-	; Constructor
-	;   initialText : optional initial text for the control
-	;   locale      : BCP-47 locale name, e.g. "tr-TR"; "" = auto-detect from keyboard
+	; initialText : optional initial text for the control
+	; locale      : BCP-47 locale name, e.g. "tr-TR"; "" = auto-detect from keyboard
 	__New(gui, opts := "", placeholder := "", initialText := "", locale := "") {
 
+		this._initialized := false ; once true, __Set no longer allows creating new "_xxx" fields (typo guard)
 		this._mode := 0
-		this._normalBg := "FFFFFF"  ; Default background color
-		this._normalFg := "000000"  ; Default foreground color
-		this._focusBg := "fffd76"   ; Default background color when focused
-		this._focusFg := "b30000"   ; Default foreground color when focused
-		this._useFocusColors := true  ; Use focus colors
-		this._maxLen := 0             ; Maximum length of text
-		this._readOnly := false       ; Read-only mode
-		this._enterToTab := true      ; Enter key acts as Tab key
-		this._inInternalEdit := false ; Internal edit mode
-		this._userSetBg := false      ; true when caller explicitly chose a bg color
-		this._excludeChars := ""      ; characters blocked in ModeAlpha (case-sensitive)
-		; Empty locale means: auto-detect current input language.
-		this._locale := locale
+		this._normalBg := "FFFFFF"
+		this._normalFg := "000000"
+		this._focusBg := "fffd76"
+		this._focusFg := "b30000"
+		this._useFocusColors := true
+		this._maxLen := 0
+		this._readOnly := false
+		this._enterToTab := true
+		this._inInternalEdit := false ; true while we're writing a value back ourselves (skip re-normalizing it)
+		this._userSetBg := false      ; true once the caller has explicitly chosen a bg color
+		this._excludeChars := ""
+		this._pendingSurrogate := 0   ; buffered high surrogate, waiting for its matching low surrogate
+		this._placeholder := placeholder
+		this._locale := locale        ; "" = auto-detect current input language
 
-		fullOpts := opts ; Combine options
-		optBg := this._ExtractOptionColor(fullOpts, "Background") ; Extract background color
-		if (optBg != "") { ; If background color is extracted
-			this._userSetBg := true ; Set background color
-			this._normalBg := optBg ; Set background color
+		fullOpts := opts
+		optBg := this._ExtractOptionColor(fullOpts, "Background")
+		if (optBg != "") {
+			this._userSetBg := true
+			this._normalBg := optBg
 		}
-		optFg := this._ExtractOptionColor(fullOpts, "c") ; Extract foreground color
-		if (optFg != "") ; If foreground color is extracted
-			this._normalFg := optFg ; Set foreground color
+		optFg := this._ExtractOptionColor(fullOpts, "c")
+		if (optFg != "")
+			this._normalFg := optFg
 
-		; Detect ReadOnly inside opts string (e.g. "x10 y10 w200 ReadOnly")
-		; so we know the control starts as read-only before .ReadOnly is set.
-		if (this._HasOption(fullOpts, "ReadOnly")) ; If ReadOnly is detected
-			this._readOnly := true ; Set ReadOnly
+		; Detect ReadOnly inside opts (e.g. "x10 y10 w200 ReadOnly") so the
+		; control starts out styled correctly before .ReadOnly is ever set.
+		if (this._HasOption(fullOpts, "ReadOnly"))
+			this._readOnly := true
 
-		this.ctrl := gui.Add("Edit", fullOpts) ; Add Edit control
-		this.hwnd := this.ctrl.Hwnd ; Get HWND
-		SuperEdit.Instances[this.hwnd] := this ; Add to instances
+		this.ctrl := gui.Add("Edit", fullOpts)
+		this.hwnd := this.ctrl.Hwnd
+		SuperEdit.Instances[this.hwnd] := this
+		this._destroyed := false
 
-		if (placeholder != "") ; If placeholder is not empty
-			SendMessage(0x1501, 1, StrPtr(placeholder), this.hwnd) ; Set placeholder
+		; Cleanup on the GUI's "Close" event (best-effort/early). Not relied
+		; on for correctness — see WM_NCDESTROY handling in _SubclassProc,
+		; which is the guaranteed cleanup path (also covers Gui.Destroy()).
+		gui.OnEvent("Close", this._onGuiClose := (*) => this.Destroy())
 
-		if (initialText != "") ; If initialText is not empty
-			this.ctrl.Value := initialText ; Set initialText
+		if (placeholder != "")
+			SendMessage(0x1501, 1, StrPtr(placeholder), this.hwnd) ; EM_SETCUEBANNER
 
-		; If ReadOnly was in opts and no custom background was set,
-		; apply the standard Windows readonly background (COLOR_BTNFACE).
-		if (this._readOnly && !this._userSetBg) { ; If ReadOnly is detected and no custom background is set
-			roColor := this._GetSysColorHex(15)   ; COLOR_BTNFACE
-			this._ApplyColors(roColor, this._normalFg) ; Apply colors
-			; Do NOT update _normalBg — it stays "FFFFFF" so that if
-			; ReadOnly is later removed, the normal white bg is restored.
+		if (initialText != "")
+			this.ctrl.Value := initialText
+
+		; Apply the standard Windows readonly background if ReadOnly was set
+		; via opts and no custom background was given.
+		if (this._readOnly && !this._userSetBg) {
+			roColor := this._GetSysColorHex(15) ; COLOR_BTNFACE
+			this._ApplyColors(roColor, this._normalFg)
+			; _normalBg stays "FFFFFF" so removing ReadOnly later restores white.
 		}
 
-		this.ctrl.OnEvent("Focus", this._OnFocus.Bind(this)) ; Focus event
-		this.ctrl.OnEvent("LoseFocus", this._OnLostFocus.Bind(this)) ; LoseFocus event
-		this.ctrl.OnEvent("Change", this._OnCtrlChange.Bind(this)) ; Change event
+		this.ctrl.OnEvent("Focus", this._OnFocus.Bind(this))
+		this.ctrl.OnEvent("LoseFocus", this._OnLostFocus.Bind(this))
+		this.ctrl.OnEvent("Change", this._OnCtrlChange.Bind(this))
 
-		if !SuperEdit._Registered { ; If SuperEdit is not registered
-			; WM_KEYDOWN and WM_CHAR via AHK OnMessage (reliable for these).
+		if !SuperEdit._Registered {
+			; WM_KEYDOWN / WM_CHAR via AHK OnMessage (reliable for these).
+			; WM_PASTE is NOT hooked this way — it misses context-menu paste,
+			; so each instance subclasses its own HWND for that instead.
 			OnMessage(0x0100, (wp, lp, m, h) => SuperEdit._HandleMessage(wp, lp, m, h)) ; WM_KEYDOWN
 			OnMessage(0x0102, (wp, lp, m, h) => SuperEdit._HandleMessage(wp, lp, m, h)) ; WM_CHAR
-			; WM_PASTE via OnMessage is NOT used here — it misses context-menu paste.
-			; Each instance subclasses its own HWND instead (see below).
 			SuperEdit._Registered := true
 		}
 
-		; Subclass this Edit control so we catch WM_PASTE (0x0302) at the
-		; Windows level — the only way that is reliable for context-menu paste.
-		; CallbackCreate keeps the function pointer alive as long as this object lives.
-		; Capture `this` in a closure so the callback can reach the instance.
-		; CallbackCreate needs a plain function; we wrap the static method.
+		; Subclass this Edit control so context-menu Paste and window
+		; destruction can be caught reliably at the Windows level.
 		_inst := this
-		this._subclassProc := CallbackCreate( ; Create callback
+		this._subclassProc := CallbackCreate(
 			(hwnd, msg, wp, lp, id, ref) => SuperEdit._SubclassProc(_inst, hwnd, msg, wp, lp, id, ref),
-			"F",   ; "Fast" — no AHK thread switch
-			6      ; HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR
+			"F", 6
 		)
-		DllCall("SetWindowSubclass", ; Set window subclass
-			"Ptr", this.hwnd, ; HWND
-			"Ptr", this._subclassProc, ; Subclass procedure
-			"UPtr", this.hwnd, ; Subclass ID
-			"UPtr", 0) ; Reference data
-	}
-
-	static Instances := Map() ; Instances map
-	static _Registered := false ; Registered flag
-
-	; Windows subclass callback — intercepts messages at the HWND level.
-	; Signature: (HWND, UINT uMsg, WPARAM, LPARAM, UINT_PTR uIdSubclass, DWORD_PTR dwRefData)
-	; The first parameter (HWND hWnd) is bound to `_` (unused); `inst` is the SuperEdit instance.
-	static _SubclassProc(inst, hwnd, msg, wParam, lParam, idSubclass, refData) {
-		; WM_PASTE = 0x0302 — catches ALL paste sources including context menu
-		if (msg = 0x0302) { ; WM_PASTE
-			if (inst._mode != 0) ; If mode is not MODE_ALL
-				return inst._DoPaste() ; Do paste
-			; MODE_ALL: fall through to DefSubclassProc
+		ok := DllCall("SetWindowSubclass",
+			"Ptr", this.hwnd,
+			"Ptr", this._subclassProc,
+			"UPtr", this.hwnd,
+			"UPtr", 0)
+		if !ok {
+			; Undo everything registered so far instead of leaving a
+			; half-constructed instance behind.
+			CallbackFree(this._subclassProc)
+			this._subclassProc := 0
+			SuperEdit.Instances.Delete(this.hwnd)
+			throw Error("SetWindowSubclass failed for control.", -1, "hwnd=" this.hwnd)
 		}
 
-		; Forward everything else to the original Edit WndProc.
-		return DllCall("DefSubclassProc", ; DefSubclassProc
-			"Ptr", hwnd,
-			"UInt", msg,
-			"UPtr", wParam,
-			"Ptr", lParam,
-			"UPtr")
+		this._initialized := true
 	}
 
-	; Handle messages for each instance
+	static Instances := Map()
+	static _Registered := false
+
+	; Windows subclass callback for this control's HWND.
+	static _SubclassProc(inst, hwnd, msg, wParam, lParam, idSubclass, refData) {
+		if (msg = 0x0302) { ; WM_PASTE — catches all paste sources, including the right-click menu
+			if (inst._mode != 0)
+				return inst._DoPaste()
+		}
+
+		; WM_NCDESTROY fires whenever this control's window handle is being
+		; destroyed — Close event, Gui.Destroy(), or the control alone being
+		; destroyed. This is the guaranteed place to clean up.
+		if (msg = 0x0082)
+			inst.Destroy(true)
+
+		return DllCall("DefSubclassProc", "Ptr", hwnd, "UInt", msg, "UPtr", wParam, "Ptr", lParam, "UPtr")
+	}
+
 	static _HandleMessage(wParam, lParam, msg, hwnd) {
-		if SuperEdit.Instances.Has(hwnd) { ; If instance exists for HWND
-			inst := SuperEdit.Instances[hwnd] ; Get instance for HWND
+		if SuperEdit.Instances.Has(hwnd) {
+			inst := SuperEdit.Instances[hwnd]
 			if (msg = 0x0100) ; WM_KEYDOWN
 				return inst._OnWMKeyDown(wParam, lParam, msg, hwnd)
 			if (msg = 0x0102) ; WM_CHAR
@@ -171,105 +178,143 @@ class SuperEdit {
 		}
 	}
 
-	; Forward unknown Edit properties/methods/events to wrapped control.
-	__Get(name, params) { ; Get property
-		if (!ObjHasOwnProp(this, "ctrl") || name = "ctrl") ; If property does not exist or is ctrl
-			throw PropertyError("Unknown property", -1, name) ; Throw error
-		return this.ctrl.%name% ; Return property
+	; Forward unknown properties/methods/events to the wrapped Edit control.
+	__Get(name, params) {
+		if (!ObjHasOwnProp(this, "ctrl") || name = "ctrl")
+			throw PropertyError("Unknown property", -1, name)
+		return this.ctrl.%name%
 	}
 
-	__Set(name, params, value) { ; Set property
-		if (SubStr(name, 1, 1) = "_" || name = "ctrl" || name = "hwnd") { ; If property is _ or ctrl or hwnd
-			if ObjHasOwnProp(this, name) ; If property exists
-				this.%name% := value ; Set property
-			else
-				this.DefineProp(name, { Value: value }) ; Define property
-			return value ; Return value
+	__Set(name, params, value) {
+		if (SubStr(name, 1, 1) = "_" || name = "ctrl" || name = "hwnd") {
+			if ObjHasOwnProp(this, name) {
+				this.%name% := value
+				return value
+			}
+			; A brand-new "_xxx" field is only expected during construction.
+			; Afterward, treat it as a typo instead of silently creating dead state.
+			if (ObjHasOwnProp(this, "_initialized") && this._initialized)
+				throw PropertyError("Unknown internal property (typo?): " name, -1, name)
+			this.DefineProp(name, { Value: value })
+			return value
 		}
 
-		if (!ObjHasOwnProp(this, "ctrl")) ; If property does not exist
-			throw PropertyError("Unknown property", -1, name) ; Throw error
-		return this.ctrl.%name% := value ; Return property
+		if (!ObjHasOwnProp(this, "ctrl"))
+			throw PropertyError("Unknown property", -1, name)
+		return this.ctrl.%name% := value
 	}
 
-	__Call(name, params) { ; Call method
-		if (!ObjHasOwnProp(this, "ctrl")) ; If property does not exist
-			throw Error("Control is not initialized yet.") ; Throw error
-		return this.ctrl.%name%(params*) ; Return property
+	__Call(name, params) {
+		if (!ObjHasOwnProp(this, "ctrl"))
+			throw Error("Control is not initialized yet.")
+		return this.ctrl.%name%(params*)
 	}
 
 	; -------------------------------------------------------
 	; VALUE
 	; -------------------------------------------------------
 	Value {
-		get => this.ctrl.Value ; Get value
-		set => (this.ctrl.Value := value) ; Set value
+		get => this.ctrl.Value
+		set => (this.ctrl.Value := value)
 	}
 
-	Clear() => (this.ctrl.Value := "") ; Clear value
+	Clear() => (this.ctrl.Value := "")
 
-	NumValue { ; Numeric value
+	NumValue { ; Number(Value), or 0 if not numeric
 		get {
-			v := this.ctrl.Value ; Get value
-			return IsNumber(v) ? Number(v) : 0 ; Return number or 0
+			v := this.ctrl.Value
+			return IsNumber(v) ? Number(v) : 0
 		}
 	}
 
 	; -------------------------------------------------------
 	; INPUT MODE
 	; -------------------------------------------------------
+	; Raw mode switch — does NOT normalize the control's existing text.
+	; Use the Mode...() methods below if you want that (on by default there).
 	InputMode {
-		get => this._mode ; Get mode
-		set => (this._mode := value) ; Set mode
+		get => this._mode
+		set {
+			if (!IsInteger(value) || value < 0 || value > 6)
+				throw ValueError("InputMode must be an integer between 0 and 6.", -1, value)
+			this._pendingSurrogate := 0 ; discard a partial character from the previous mode
+			this._mode := value
+		}
 	}
 
-	ModeAll() => (this._mode := 0) ; Set mode to all
-	ModeNumeric() => (this._mode := 1) ; Set mode to numeric
-	ModeAlpha(locale := "") { ; Set mode to alpha
+	; Each Mode...() method normalizes the control's existing text by
+	; default, so switching modes doesn't leave stale content behind that
+	; violates the new mode. Pass normalize:=false to only filter future input.
+	ModeAll() {
+		this._pendingSurrogate := 0
+		this._mode := 0
+	}
+	ModeNumeric(normalize := true) {
+		this._pendingSurrogate := 0
+		this._mode := 1
+		if normalize
+			this._ApplyNormalizationToCurrentValue()
+	}
+	ModeAlpha(locale := "", normalize := true) {
+		this._pendingSurrogate := 0
 		this._mode := 2
 		if (locale != "")
 			this._locale := locale
+		if normalize
+			this._ApplyNormalizationToCurrentValue()
 	}
-	ModeUpper(locale := "") { ; Set mode to upper
+	ModeUpper(locale := "", normalize := true) {
+		this._pendingSurrogate := 0
 		this._mode := 3
 		if (locale != "")
 			this._locale := locale
+		if normalize
+			this._ApplyNormalizationToCurrentValue()
 	}
-	ModeLower(locale := "") { ; Set mode to lower
+	ModeLower(locale := "", normalize := true) {
+		this._pendingSurrogate := 0
 		this._mode := 4
 		if (locale != "")
 			this._locale := locale
+		if normalize
+			this._ApplyNormalizationToCurrentValue()
 	}
-	ModeSentence(locale := "") { ; Set mode to sentence
+	ModeSentence(locale := "", normalize := true) {
+		this._pendingSurrogate := 0
 		this._mode := 5
 		if (locale != "")
 			this._locale := locale
+		if normalize
+			this._ApplyNormalizationToCurrentValue()
 	}
-	ModeTitle(locale := "") { ; Set mode to title
+	ModeTitle(locale := "", normalize := true) {
+		this._pendingSurrogate := 0
 		this._mode := 6
 		if (locale != "")
 			this._locale := locale
+		if normalize
+			this._ApplyNormalizationToCurrentValue()
 	}
 
 	; -------------------------------------------------------
 	; LOCALE
 	; -------------------------------------------------------
 	Locale {
-		get => (this._locale != "" ? this._locale : this._GetInputLocaleName()) ; Get locale
-		set => (this._locale := value) ; Set locale
+		get => (this._locale != "" ? this._locale : this._GetInputLocaleName())
+		set => (this._locale := value)
 	}
 
-	; Characters to block in ModeAlpha. Case-sensitive by default.
+	; Characters to block in ModeAlpha. Case-sensitive.
 	; e.g. e.ExcludeChars := "QWXqwx"
 	ExcludeChars {
-		get => this._excludeChars ; Get exclude chars
-		set => (this._excludeChars := value) ; Set exclude chars
+		get => this._excludeChars
+		set => (this._excludeChars := value)
 	}
 
 	; -------------------------------------------------------
 	; COLORS
 	; -------------------------------------------------------
-	SetNormalColors(bgHex, fgHex) { ; Set normal colors
+	SetNormalColors(bgHex, fgHex) {
 		this._useFocusColors := true
 		this._userSetBg := true
 		this._normalBg := bgHex
@@ -277,7 +322,7 @@ class SuperEdit {
 		this._ApplyColors(bgHex, fgHex)
 	}
 
-	SetFocusColors(bgHex, fgHex) { ; Set focus colors
+	SetFocusColors(bgHex, fgHex) {
 		this._useFocusColors := true
 		this._focusBg := bgHex
 		this._focusFg := fgHex
@@ -285,7 +330,7 @@ class SuperEdit {
 
 	EnableFocusColors(enabled := true) => (this._useFocusColors := !!enabled)
 
-	_ApplyColors(bgHex, fgHex) { ; Apply colors
+	_ApplyColors(bgHex, fgHex) {
 		this.ctrl.Opt("Background" . bgHex)
 		this.ctrl.Opt("c" . fgHex)
 	}
@@ -294,26 +339,26 @@ class SuperEdit {
 	; PROPERTIES
 	; -------------------------------------------------------
 	MaxLength {
-		get => this._maxLen ; Get max length
+		get => this._maxLen
 		set {
-			this._maxLen := value ; Set max length
+			if (!IsInteger(value) || value < 0)
+				throw ValueError("MaxLength must be a non-negative integer.", -1, value)
+			this._maxLen := value
 			SendMessage(0x00C5, value, 0, this.hwnd) ; EM_LIMITTEXT
 		}
 	}
 
 	ReadOnly {
-		get => this._readOnly ; Get read-only
+		get => this._readOnly
 		set {
-			this._readOnly := !!value ; Set read-only
+			this._readOnly := !!value
 			SendMessage(0x00CF, this._readOnly ? 1 : 0, 0, this.hwnd) ; EM_SETREADONLY
 			; If no custom background was set, mirror the system ReadOnly color.
 			if (!this._userSetBg) {
 				if (this._readOnly) {
-					; COLOR_BTNFACE (index 15) = standard Windows readonly/disabled bg
-					roColor := this._GetSysColorHex(15)
+					roColor := this._GetSysColorHex(15) ; COLOR_BTNFACE
 					this._ApplyColors(roColor, this._normalFg)
 				} else {
-					; Restore default white edit background
 					this._ApplyColors(this._normalBg, this._normalFg)
 				}
 			}
@@ -321,16 +366,16 @@ class SuperEdit {
 	}
 
 	EnterToTab {
-		get => this._enterToTab ; Get enter to tab
-		set => (this._enterToTab := !!value) ; Set enter to tab
+		get => this._enterToTab
+		set => (this._enterToTab := !!value)
 	}
 
-	SetPlaceholder(text) { ; Set placeholder
+	SetPlaceholder(text) {
 		this._placeholder := text
 		SendMessage(0x1501, 1, StrPtr(text), this.hwnd)
 	}
 
-	SetFont(opts, fontName := "") => this.ctrl.SetFont(opts, fontName) ; Set font
+	SetFont(opts, fontName := "") => this.ctrl.SetFont(opts, fontName)
 
 	Enabled {
 		get => this.ctrl.Enabled
@@ -377,7 +422,7 @@ class SuperEdit {
 	; INTERNAL - Locale helpers
 	; -------------------------------------------------------
 	_GetSystemLocale() {
-		buf := Buffer(170, 0) ; 85 WCHAR
+		buf := Buffer(170, 0)
 		if !DllCall("GetUserDefaultLocaleName", "Ptr", buf, "Int", 85, "Int")
 			return ""
 		return StrGet(buf)
@@ -390,7 +435,7 @@ class SuperEdit {
 				tid := DllCall("GetWindowThreadProcessId", "Ptr", hwnd, "UInt*", 0, "UInt")
 				hkl := DllCall("GetKeyboardLayout", "UInt", tid, "UPtr")
 				lcid := hkl & 0xFFFF
-				buf := Buffer(170, 0) ; 85 WCHAR
+				buf := Buffer(170, 0)
 				if DllCall("LCIDToLocaleName", "UInt", lcid, "Ptr", buf, "Int", 85, "UInt", 0, "Int")
 					return StrGet(buf)
 			}
@@ -437,24 +482,24 @@ class SuperEdit {
 	; -------------------------------------------------------
 	; INTERNAL - Helpers
 	; -------------------------------------------------------
-	_RejectInput() { ; Reject input
+	_RejectInput() {
 		SoundBeep(1000, 40)
 		return 0
 	}
 
-	_GetSelStartEnd() { ; Get selection start and end
+	_GetSelStartEnd() {
 		sel := SendMessage(0x00B0, 0, 0, this.hwnd) ; EM_GETSEL
-		return [sel & 0xFFFF, (sel >> 16) & 0xFFFF]
+		return [
+			sel & 0xFFFF,
+			(sel >> 16) & 0xFFFF
+		]
 	}
 
-	_IsLetterChar(ch) => (ch ~= "^\p{L}$") ; Is letter char
+	_IsLetterChar(ch) => (ch ~= "^\p{L}$")
 
-	; Returns true if `ch` is allowed in ModeAlpha.
-	; Rules applied in order:
-	;   1. Must be a Unicode letter
-	;   2. If locale is set and has a pattern, must match that pattern
-	;   3. If ExcludeChars is set, must not be in the list
-	_IsAllowedAlphaChar(ch) { ; Is allowed alpha char
+	; Returns true if `ch` is allowed in ModeAlpha:
+	; must be a Unicode letter, match the locale pattern (if any), and not be in ExcludeChars.
+	_IsAllowedAlphaChar(ch) {
 		if !this._IsLetterChar(ch)
 			return false
 		if (this._locale != "") {
@@ -470,9 +515,7 @@ class SuperEdit {
 		return true
 	}
 
-	; Returns the Windows system color (GetSysColor) as a 6-digit hex string.
-	;   colorIndex 15 = COLOR_BTNFACE  (standard readonly / disabled edit bg)
-	;   colorIndex  5 = COLOR_WINDOW   (standard editable edit bg)
+	; colorIndex 15 = COLOR_BTNFACE (readonly/disabled bg), 5 = COLOR_WINDOW (editable bg)
 	_GetSysColorHex(colorIndex) {
 		rgb := DllCall("GetSysColor", "Int", colorIndex, "UInt")
 		r := (rgb & 0xFF)
@@ -481,7 +524,7 @@ class SuperEdit {
 		return Format("{:02X}{:02X}{:02X}", r, g, b)
 	}
 
-	; Returns true if `optName` appears as a standalone word in `opts`.
+	; True if `optName` appears as a standalone word in `opts`.
 	_HasOption(opts, optName) {
 		optLower := StrLower(opts)
 		nameLower := StrLower(optName)
@@ -491,7 +534,7 @@ class SuperEdit {
 		return false
 	}
 
-	_ExtractOptionColor(opts, prefix) { ; Extract option color
+	_ExtractOptionColor(opts, prefix) {
 		if (opts = "")
 			return ""
 
@@ -501,15 +544,14 @@ class SuperEdit {
 				continue
 			if (StrLower(SubStr(part, 1, prefixLen)) != StrLower(prefix))
 				continue
-			; Avoid matching options like "Center" when prefix = "c"
-			if (prefix = "c" && StrLower(part) = "center")
+			if (prefix = "c" && StrLower(part) = "center") ; avoid matching "Center" as color prefix "c"
 				continue
 			return SubStr(part, prefixLen + 1)
 		}
 		return ""
 	}
 
-	_ShouldUpperSentence(textBefore) { ; Should upper sentence
+	_ShouldUpperSentence(textBefore) {
 		trimmed := RegExReplace(textBefore, "\s+$")
 		if (trimmed = "")
 			return true
@@ -517,14 +559,14 @@ class SuperEdit {
 		return InStr(".?!", last) > 0
 	}
 
-	_ShouldUpperTitle(textBefore) { ; Should upper title
+	_ShouldUpperTitle(textBefore) {
 		if (textBefore = "")
 			return true
 		last := SubStr(textBefore, StrLen(textBefore), 1)
 		return !this._IsLetterChar(last)
 	}
 
-	_FilterNumericText(text, existingWithoutSelection := "") { ; Filter numeric text
+	_FilterNumericText(text, existingWithoutSelection := "") {
 		result := ""
 		loop parse text {
 			ch := A_LoopField
@@ -540,7 +582,7 @@ class SuperEdit {
 		return result
 	}
 
-	_FilterAlphaText(text) { ; Filter alpha text
+	_FilterAlphaText(text) {
 		result := ""
 		loop parse text {
 			ch := A_LoopField
@@ -550,7 +592,7 @@ class SuperEdit {
 		return result
 	}
 
-	_TransformSentenceText(text, textBefore := "") { ; Transform sentence text
+	_TransformSentenceText(text, textBefore := "") {
 		result := ""
 		needUpper := this._ShouldUpperSentence(textBefore)
 		loop parse text {
@@ -567,7 +609,7 @@ class SuperEdit {
 		return result
 	}
 
-	_TransformTitleText(text, textBefore := "") { ; Transform title text
+	_TransformTitleText(text, textBefore := "") {
 		result := ""
 		needUpper := this._ShouldUpperTitle(textBefore)
 		loop parse text {
@@ -583,8 +625,10 @@ class SuperEdit {
 		return result
 	}
 
-	_TransformChar(code, forceUpper := false, forceLower := false) {
-		ch := Chr(code)
+	; `ch` is always a full character string (not a raw WM_CHAR code unit),
+	; so these three also work for supplementary-plane characters (emoji etc.)
+	; that arrive as a combined UTF-16 surrogate pair.
+	_TransformChar(ch, forceUpper := false, forceLower := false) {
 		if (forceUpper || this._mode = 3)
 			return this._LCMap(ch, true)
 		if (forceLower || this._mode = 4)
@@ -592,8 +636,7 @@ class SuperEdit {
 		return ch
 	}
 
-	_SentenceCaseChar(code) { ; Sentence case char
-		ch := Chr(code)
+	_SentenceCaseChar(ch) {
 		if !this._IsLetterChar(ch)
 			return ch
 
@@ -602,8 +645,7 @@ class SuperEdit {
 		return this._ShouldUpperSentence(textBefore) ? this._LCMap(ch, true) : this._LCMap(ch, false)
 	}
 
-	_TitleCaseChar(code) { ; Title case char
-		ch := Chr(code)
+	_TitleCaseChar(ch) {
 		if !this._IsLetterChar(ch)
 			return ch
 
@@ -612,7 +654,7 @@ class SuperEdit {
 		return this._ShouldUpperTitle(textBefore) ? this._LCMap(ch, true) : this._LCMap(ch, false)
 	}
 
-	_NormalizeWholeValue(text) { ; Normalize whole value
+	_NormalizeWholeValue(text) {
 		if (this._mode = 0)
 			return text
 		if (this._mode = 1)
@@ -630,18 +672,21 @@ class SuperEdit {
 		return text
 	}
 
-	_OnCtrlChange(ctrl, info) { ; On ctrl change
-		; Guard: skip if we triggered this change ourselves,
-		; or if no transformation is needed (MODE_ALL).
+	_OnCtrlChange(ctrl, info) {
 		if (this._inInternalEdit || this._mode = 0)
 			return
+		this._ApplyNormalizationToCurrentValue()
+	}
 
+	; Re-normalizes the control's current text against the active mode,
+	; preserving cursor position. No-op if the value already matches.
+	; Shared by _OnCtrlChange and the Mode...() methods.
+	_ApplyNormalizationToCurrentValue() {
 		current := this.ctrl.Value
 		normalized := this._NormalizeWholeValue(current)
 		if (normalized = current)
 			return
 
-		; Cursor position before we overwrite the value.
 		sel := this._GetSelStartEnd()
 		newPos := Min(StrLen(normalized), sel[1])
 
@@ -657,7 +702,7 @@ class SuperEdit {
 	; -------------------------------------------------------
 	; INTERNAL - WM_KEYDOWN / WM_CHAR / WM_PASTE
 	; -------------------------------------------------------
-	_OnWMKeyDown(wParam, lParam, msg, hwnd) { ; On WM_KEYDOWN
+	_OnWMKeyDown(wParam, lParam, msg, hwnd) {
 
 		; Enter → Tab
 		if (wParam = 13 && this._enterToTab) {
@@ -665,16 +710,15 @@ class SuperEdit {
 			return 0
 		}
 
-		; Ctrl+V  (VK_V = 0x56)
-		; Intercepting here is more reliable than WM_PASTE because
-		; AHK's OnMessage does not always fire WM_PASTE for child controls.
+		; Ctrl+V (VK_V = 0x56) — intercepted here since WM_PASTE via
+		; OnMessage isn't reliable for child controls.
 		if (wParam = 0x56 && GetKeyState("Ctrl", "P")) {
 			if (this._mode != 0)
 				return this._DoPaste()
-			return  ; MODE_ALL: let Edit handle it normally
+			return
 		}
 
-		; Shift+Insert  (VK_INSERT = 0x2D)
+		; Shift+Insert (VK_INSERT = 0x2D)
 		if (wParam = 0x2D && GetKeyState("Shift", "P")) {
 			if (this._mode != 0)
 				return this._DoPaste()
@@ -682,9 +726,8 @@ class SuperEdit {
 		}
 	}
 
-	; Unified paste handler.
-	; Called from WM_KEYDOWN (primary) and WM_PASTE (fallback).
-	_DoPaste() { ; Do paste
+	; Unified paste handler, called from WM_KEYDOWN (primary) and WM_PASTE (fallback).
+	_DoPaste() {
 		if (this._readOnly)
 			return 0
 
@@ -712,17 +755,16 @@ class SuperEdit {
 		else
 			filtered := clipText
 
-		; Block _OnCtrlChange from re-normalizing what we just inserted.
-		this._inInternalEdit := true
+		this._inInternalEdit := true ; block _OnCtrlChange from re-normalizing what we just inserted
 		try
-			SendMessage(0x00C2, 1, StrPtr(filtered), this.hwnd)   ; EM_REPLACESEL
+			SendMessage(0x00C2, 1, StrPtr(filtered), this.hwnd) ; EM_REPLACESEL
 		finally
 			this._inInternalEdit := false
 
-		return 0    ; block default paste
+		return 0 ; block default paste
 	}
 
-	_OnWMChar(wParam, lParam, msg, hwnd) { ; On WM_CHAR
+	_OnWMChar(wParam, lParam, msg, hwnd) {
 
 		if (this._readOnly && wParam >= 32)
 			return this._RejectInput()
@@ -730,9 +772,37 @@ class SuperEdit {
 		if (wParam < 32)
 			return
 
+		if (this._mode = 0) ; no filtering — let Edit handle everything natively
+			return
+
+		; WM_CHAR delivers supplementary-plane characters (e.g. emoji) as two
+		; messages: a high surrogate (0xD800-0xDBFF) then a low surrogate
+		; (0xDC00-0xDFFF). Buffer the first and combine with the second
+		; before running mode-specific filtering/casing.
+		if (wParam >= 0xD800 && wParam <= 0xDBFF) {
+			this._pendingSurrogate := wParam
+			return 0
+		}
+		if (this._pendingSurrogate) {
+			pending := this._pendingSurrogate
+			this._pendingSurrogate := 0
+			if (wParam >= 0xDC00 && wParam <= 0xDFFF) {
+				cp := ((pending - 0xD800) << 10) + (wParam - 0xDC00) + 0x10000
+				return this._HandleChar(Chr(cp))
+			}
+			; stray/unpaired high surrogate — drop it and handle wParam normally
+		}
+
+		return this._HandleChar(Chr(wParam))
+	}
+
+	; Mode-specific filtering/casing for a single character.
+	_HandleChar(ch) {
+		code := Ord(ch)
+
 		if (this._mode = 1) {  ; NUMERIC
-			isDigit := (wParam >= 48 && wParam <= 57)
-			isDot := (wParam = 46)
+			isDigit := (code >= 48 && code <= 57)
+			isDot := (code = 46)
 			if (!isDigit && !isDot)
 				return this._RejectInput()
 
@@ -747,34 +817,33 @@ class SuperEdit {
 		}
 
 		if (this._mode = 2) { ; ALPHA
-			if !this._IsAllowedAlphaChar(Chr(wParam))
+			if !this._IsAllowedAlphaChar(ch)
 				return this._RejectInput()
 			return
 		}
 
 		if (this._mode = 3 || this._mode = 4) { ; UPPER / LOWER
-			transformed := this._TransformChar(wParam)
+			transformed := this._TransformChar(ch)
 			SendMessage(0x00C2, 1, StrPtr(transformed), this.hwnd) ; EM_REPLACESEL
 			return 0
 		}
 
 		if (this._mode = 5) { ; SENTENCE
-			transformed := this._SentenceCaseChar(wParam)
+			transformed := this._SentenceCaseChar(ch)
 			SendMessage(0x00C2, 1, StrPtr(transformed), this.hwnd)
 			return 0
 		}
 
 		if (this._mode = 6) { ; TITLE
-			transformed := this._TitleCaseChar(wParam)
+			transformed := this._TitleCaseChar(ch)
 			SendMessage(0x00C2, 1, StrPtr(transformed), this.hwnd)
 			return 0
 		}
 	}
 
-	_OnWMPaste(wParam, lParam, msg, hwnd) { ; On WM_PASTE
-		; NOTE: Context-menu paste is now caught by the SetWindowSubclass
-		; callback (_SubclassProc). This handler is kept for any remaining
-		; edge-cases where WM_PASTE arrives via AHK OnMessage.
+	_OnWMPaste(wParam, lParam, msg, hwnd) {
+		; Context-menu paste is caught by the subclass callback (_SubclassProc).
+		; This stays as a fallback for any WM_PASTE that arrives via AHK OnMessage.
 		if (this._mode = 0)
 			return
 		return this._DoPaste()
@@ -783,17 +852,41 @@ class SuperEdit {
 	; -------------------------------------------------------
 	; DESTRUCTOR
 	; -------------------------------------------------------
-	__Delete() {
-		; Remove the window subclass before the control is destroyed.
-		if (this._subclassProc) {
-			DllCall("RemoveWindowSubclass",
-				"Ptr", this.hwnd,
-				"Ptr", this._subclassProc,
-				"UPtr", this.hwnd)
-			CallbackFree(this._subclassProc)
-			this._subclassProc := 0
-		}
+	; Removes the window subclass, frees the callback, and removes this
+	; instance from the static Instances map. Idempotent — safe to call more
+	; than once, and safe to call manually before the GUI closes.
+	;
+	; `_fromNCDestroy` is for internal use only (see _SubclassProc). When
+	; true, this call is happening from inside the subclass callback that's
+	; about to be freed, so freeing it immediately would be unsafe. In that
+	; case the actual RemoveWindowSubclass/CallbackFree calls are deferred
+	; via a zero-delay timer to run after the callback has returned.
+	Destroy(_fromNCDestroy := false) {
+		if this._destroyed
+			return
+		this._destroyed := true
+
 		if SuperEdit.Instances.Has(this.hwnd)
 			SuperEdit.Instances.Delete(this.hwnd)
+
+		if (this._subclassProc) {
+			proc := this._subclassProc
+			hwndCopy := this.hwnd
+			this._subclassProc := 0
+
+			if _fromNCDestroy {
+				SetTimer(() => (
+					DllCall("RemoveWindowSubclass", "Ptr", hwndCopy, "Ptr", proc, "UPtr", hwndCopy),
+					CallbackFree(proc)
+				), -1)
+			} else {
+				DllCall("RemoveWindowSubclass", "Ptr", hwndCopy, "Ptr", proc, "UPtr", hwndCopy)
+				CallbackFree(proc)
+			}
+		}
+	}
+
+	__Delete() {
+		this.Destroy()
 	}
 }
